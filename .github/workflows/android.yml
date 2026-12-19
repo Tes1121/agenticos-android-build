@@ -63,6 +63,19 @@ jobs:
       - name: Install pinned frontend tooling
         working-directory: mobile
         run: npm install --no-save --package-lock=false --no-audit --no-fund @tauri-apps/cli@2.11.4
+      - name: Patch Android Rust callback to installed npm CLI
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('mobile/src-tauri/gen/android/buildSrc/src/main/java/co/vstorm/agenticos/kotlin/BuildTask.kt')
+          text=p.read_text()
+          assert 'val executable = """bun""";' in text
+          assert 'listOf("tauri", "android", "android-studio-script")' in text
+          text=text.replace('val executable = """bun""";', 'val executable = """npx""";')
+          text=text.replace('listOf("tauri", "android", "android-studio-script")', 'listOf("--no-install", "tauri", "android", "android-studio-script")')
+          p.write_text(text)
+          PY
+          git diff -- mobile/src-tauri/gen/android > android-build.patch
       - name: Build signed debug APK with bundled UI
         working-directory: mobile
         run: |
@@ -131,6 +144,7 @@ jobs:
           name: build-diagnostics-and-intermediates
           path: |
             build-attempt-*.log
+            android-build.patch
             android-intermediates.tar.gz
             mobile/src-tauri/gen/android/app/build/reports/
           retention-days: 3
