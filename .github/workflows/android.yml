@@ -1,0 +1,82 @@
+name: AgenticOS Android arm64
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Checkout pinned upstream
+        uses: actions/checkout@v4
+        with:
+          repository: vstorm-co/agenticos
+          ref: d669a890838267891e6c09e942da9bbd99fa7e56
+          persist-credentials: false
+          sparse-checkout: |
+            mobile
+            desktop/core
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Rust Android target
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.2.12479018'
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - name: Install pinned frontend tooling
+        working-directory: mobile
+        run: npm install --no-save --package-lock=false --no-audit --no-fund @tauri-apps/cli@2.11.4
+      - name: Build signed debug APK with bundled UI
+        working-directory: mobile
+        run: |
+          set -o pipefail
+          npx tauri android build --debug --apk --target aarch64 --features tauri/custom-protocol --ci 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+      - name: Verify APK signature, package and ABI
+        run: |
+          python3 - <<'PY'
+          import pathlib, shutil, zipfile
+          apks=list(pathlib.Path('mobile/src-tauri/gen/android/app/build/outputs/apk').rglob('*.apk'))
+          assert len(apks)==1, apks
+          dest=pathlib.Path('artifact'); dest.mkdir()
+          shutil.copy2(apks[0], dest/'agenticos-arm64.apk')
+          with zipfile.ZipFile(apks[0]) as z:
+              assert z.testzip() is None
+              abis={n.split('/')[1] for n in z.namelist() if n.startswith('lib/') and n.endswith('.so')}
+              assert abis=={'arm64-v8a'}, abis
+              print('Verified ABIs:', abis)
+          PY
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs artifact/agenticos-arm64.apk | tee artifact/signature.txt
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging artifact/agenticos-arm64.apk | tee artifact/package.txt
+          sha256sum artifact/agenticos-arm64.apk | tee artifact/SHA256SUMS
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: agenticos-android-arm64-debug
+          path: artifact/
+          retention-days: 3
+          if-no-files-found: error
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics
+          path: |
+            build.log
+            mobile/src-tauri/gen/android/app/build/reports/
+          retention-days: 3
+          if-no-files-found: ignore
