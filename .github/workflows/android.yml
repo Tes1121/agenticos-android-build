@@ -29,6 +29,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Restore build caches
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.npm
+            mobile/src-tauri/target
+          key: android-arm64-d669a890-v1-${{ github.run_id }}
+          restore-keys: android-arm64-d669a890-v1-
+      - name: Limit Gradle download concurrency
+        run: |
+          mkdir -p ~/.gradle
+          printf '%s\n' 'org.gradle.workers.max=2' 'org.gradle.parallel=false' 'org.gradle.daemon=false' > ~/.gradle/gradle.properties
       - name: Install Rust Android target
         run: |
           rustup update stable --no-self-update
@@ -49,8 +66,24 @@ jobs:
       - name: Build signed debug APK with bundled UI
         working-directory: mobile
         run: |
-          set -o pipefail
-          npx tauri android build --debug --apk --target aarch64 --features tauri/custom-protocol --ci 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          python3 - <<'PY'
+          import subprocess, pathlib, time, sys
+          root=pathlib.Path('..').resolve()
+          command=['npx','--no-install','tauri','android','build','--debug','--apk','--target','aarch64','--features','tauri/custom-protocol','--ci']
+          for attempt in range(1,4):
+              log=root/f'build-attempt-{attempt}.log'
+              with log.open('w') as out:
+                  process=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+                  for line in process.stdout:
+                      print(line,end='',flush=True); out.write(line)
+                  code=process.wait()
+              if code==0: sys.exit(0)
+              text=log.read_text()
+              if attempt==3 or not ('429' in text and 'Too Many Requests' in text): sys.exit(code)
+              wait=120*attempt
+              print(f'Transient HTTP429; bounded backoff {wait}s before attempt {attempt+1}',flush=True)
+              time.sleep(wait)
+          PY
       - name: Verify APK signature, package and ABI
         run: |
           python3 - <<'PY'
@@ -75,13 +108,42 @@ jobs:
           path: artifact/
           retention-days: 3
           if-no-files-found: error
-      - name: Upload build diagnostics
+      - name: Preserve native libraries and generated build inputs
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import pathlib, tarfile
+          root=pathlib.Path('mobile/src-tauri')
+          with tarfile.open('android-intermediates.tar.gz','w:gz') as archive:
+              for base in [root/'gen/android', root/'target', pathlib.Path.home()/'.cargo/registry/src']:
+                  if not base.exists(): continue
+                  for p in base.rglob('*'):
+                      if not p.is_file(): continue
+                      relevant=(p.name=='libagenticos_mobile.so' or p.suffix in ['.gradle','.kts','.properties'] or p.name in ['gradlew','gradle-wrapper.jar','AndroidManifest.xml'] or ('buildSrc' in p.parts and p.suffix in ['.kt','.java']))
+                      if relevant:
+                          arc=str(p) if not p.is_absolute() else 'cargo-plugin-inputs/'+str(p.relative_to(pathlib.Path.home()/'.cargo/registry/src'))
+                          archive.add(p,arcname=arc)
+          PY
+      - name: Upload build diagnostics and intermediates
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-diagnostics
+          name: build-diagnostics-and-intermediates
           path: |
-            build.log
+            build-attempt-*.log
+            android-intermediates.tar.gz
             mobile/src-tauri/gen/android/app/build/reports/
           retention-days: 3
-          if-no-files-found: ignore
+          if-no-files-found: warn
+      - name: Save reusable caches even after build failure
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.npm
+            mobile/src-tauri/target
+          key: android-arm64-d669a890-v1-${{ github.run_id }}
